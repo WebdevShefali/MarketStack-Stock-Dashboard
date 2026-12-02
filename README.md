@@ -44,7 +44,7 @@ source .venv/bin/activate
 
 **Windows**
 ```bash
-.venv\Scripts\activate
+.\.venv\Scripts\Activate.ps1
 ```
 
 ### 3. Install dependencies
@@ -86,7 +86,7 @@ python -m pytest -v
 ## Project Structure
 
 ```text
-stock-dashboard/
+MarketStack-Stock-Dashboard/
 ├── app.py
 ├── marketstack_client.py
 ├── metrics.py
