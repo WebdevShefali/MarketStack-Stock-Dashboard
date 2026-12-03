@@ -1,127 +1,226 @@
+import os
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-import streamlit as st
 import pandas as pd
+import streamlit as st
 
 from marketstack_client import MarketstackClient, MarketstackError
-from metrics import daily_changes, price_frame
+from metrics import daily_changes, pick_price, price_frame
+
+st.set_page_config(page_title="Stock market dashboard", layout="wide")
+
+EXCHANGES = {"Nasdaq": "XNAS", "NYSE": "XNYS", "London Stock Exchange": "XLON"}
+INTRADAY_PLANS = set()  # add your plan name after you confirm the tier on the product page
 
 
-st.set_page_config(
-    page_title="Stock Market Dashboard",
-    page_icon="📈",
-    layout="wide"
-)
-
-st.title("📈 Stock Market Dashboard")
-st.write("Explore stock market data using Marketstack.")
-
-
-def get_api_key():
+def secret(name, default=None):
     try:
-        return st.secrets["MARKETSTACK_KEY"]
+        return st.secrets[name]
     except (KeyError, FileNotFoundError):
-        return None
+        return os.environ.get(name, default)
+
+
+PLAN = str(secret("PLAN", "free")).lower()
 
 
 @st.cache_resource
-def get_client(api_key):
-    return MarketstackClient(api_key)
+def client():
+    return MarketstackClient(secret("MARKETSTACK_KEY"))
 
 
-@st.cache_data(ttl=300)
-def fetch_stock_data(api_key, symbols, date_from, date_to):
-    client = get_client(api_key)
+@st.cache_data(ttl=86400)
+def search_tickers(mic, query):
+    body = client().get("/tickerslist", exchange=mic, search=query, limit=50)
+    return [(r["ticker"], r.get("name", "")) for r in body["data"]]
 
-    return client.get_all(
-        "/eod",
-        symbols=symbols,
-        date_from=date_from,
-        date_to=date_to,
-        sort="ASC",
-        limit=1000
+
+@st.cache_data(ttl=86400)
+def ticker_flags(symbol):
+    data = client().get(f"/tickers/{symbol}")
+    return {"has_eod": data.get("has_eod"), "has_intraday": data.get("has_intraday")}
+
+
+@st.cache_data(ttl=3600)
+def recent_eod(symbols):
+    start = (date.today() - timedelta(days=10)).isoformat()
+    return client().get_all("/eod", symbols=",".join(symbols), date_from=start, limit=1000)
+
+
+@st.cache_data(ttl=12 * 3600)
+def eod_range(symbols, date_from, date_to):
+    return client().get_all(
+        "/eod", symbols=",".join(symbols), date_from=date_from, date_to=date_to, sort="ASC"
     )
 
 
-api_key = get_api_key()
+@st.cache_data(ttl=900)
+def intraday_latest(symbols):
+    return client().get("/intraday/latest", symbols=",".join(symbols))["data"]
 
-if not api_key:
-    st.error(
-        "Marketstack API key not found. "
-        "Add MARKETSTACK_KEY to .streamlit/secrets.toml."
-    )
+
+@st.cache_data(ttl=86400)
+def exchange_timezone(mic):
+    rows = client().get("/exchanges", search=mic, limit=5)["data"]
+    tz = rows[0].get("timezone") if rows else None
+    return tz.get("timezone") if isinstance(tz, dict) else tz
+
+
+@st.cache_data(ttl=86400)
+def index_codes():
+    return client().get("/indexlist")["data"]
+
+
+@st.cache_data(ttl=1800)
+def index_info(code):
+    return client().get("/indexinfo", index=code)
+
+
+def market_is_open(tz_name):
+    """Weekdays 09:30 to 16:00 in the exchange timezone. Holidays are not covered."""
+    if not tz_name:
+        return True
+    now = datetime.now(ZoneInfo(tz_name))
+    return now.weekday() < 5 and (9, 30) <= (now.hour, now.minute) < (16, 0)
+
+
+def show_error(err):
+    admin = err.status == 401 or err.code in (101, 102, 107) or (err.status == 403 and err.code == 104)
+    if admin:
+        st.error("The API key is missing, invalid or blocked. Ask the admin to check the account.")
+        st.stop()
+    elif err.status == 403:
+        st.info("This feature is not on your plan. Upgrade to see it.")
+    elif err.status in (429, 500, 503):
+        st.warning("marketstack is busy. We will retry on the next refresh.")
+    elif err.status == 422:
+        st.warning("One of the tickers or dates is not valid. Check your input.")
+    else:
+        st.error("Could not load data. Try again in a minute.")
+
+
+if not secret("MARKETSTACK_KEY"):
+    st.error("Set MARKETSTACK_KEY in .streamlit/secrets.toml or as an environment variable.")
     st.stop()
 
-
-st.sidebar.header("Dashboard Settings")
-
-symbols = st.sidebar.text_input(
-    "Stock symbols",
-    value="AAPL,MSFT"
-).upper().replace(" ", "")
-
-date_from = st.sidebar.date_input(
-    "Start date",
-    value=pd.Timestamp.today() - pd.Timedelta(days=30)
+# Sidebar: exchange, symbols, dates, mode
+exchange = st.sidebar.selectbox("Exchange", list(EXCHANGES))
+mic = EXCHANGES[exchange]
+query = st.sidebar.text_input("Search by name", "apple")
+options = []
+try:
+    options = search_tickers(mic, query) if query else []
+except MarketstackError as err:
+    show_error(err)
+names = st.session_state.setdefault("names", {})
+names.update({t: n for t, n in options})
+st.session_state.setdefault("picked", [])
+# Earlier picks stay first, so the option order does not shift when the search changes
+choices = list(dict.fromkeys(st.session_state["picked"] + [t for t, _ in options]))
+picked = st.sidebar.multiselect(
+    "Symbols", choices, key="picked",
+    format_func=lambda t: f"{t} - {names[t]}" if names.get(t) else t,
 )
-
-date_to = st.sidebar.date_input(
-    "End date",
-    value=pd.Timestamp.today()
-)
-
-if date_from > date_to:
-    st.error("Start date must be before or equal to end date.")
-    st.stop()
-
-if not symbols:
-    st.warning("Enter at least one stock symbol.")
-    st.stop()
-
-if st.button("Load stock data"):
+manual = st.sidebar.text_input("Or type a ticker (BRK.B becomes BRK-B)")
+if manual:
+    symbol = manual.strip().upper().replace(".", "-")
     try:
-        with st.spinner("Fetching stock market data..."):
-            rows = fetch_stock_data(
-                api_key,
-                symbols,
-                date_from.isoformat(),
-                date_to.isoformat()
-            )
-
-        if not rows:
-            st.warning("No stock data found for the selected dates.")
-            st.stop()
-
-        st.subheader("Latest Stock Prices")
-
-        changes = daily_changes(rows)
-
-        if changes:
-            st.dataframe(
-                pd.DataFrame(changes),
-                use_container_width=True
-            )
+        flags = ticker_flags(symbol)
+        if flags["has_eod"]:
+            picked = picked + [symbol]
         else:
-            st.info("Not enough data to calculate daily changes.")
+            st.sidebar.warning(f"No data for {symbol}")
+    except MarketstackError:
+        st.sidebar.warning(f"No data for {symbol}")
+symbols = tuple(sorted(set(s.upper() for s in picked)))
 
-        st.subheader("Stock Price Chart")
+today = date.today()
+date_from, date_to = (
+    list(st.sidebar.date_input("Date range", (today - timedelta(days=90), today))) + [today]
+)[:2]
+intraday_on = PLAN in INTRADAY_PLANS
+mode = st.sidebar.radio("Data mode", ["End of day", "Intraday"] if intraday_on else ["End of day"])
+if st.sidebar.button("Refresh"):
+    st.cache_data.clear()
 
-        prices = price_frame(rows)
+st.title("Stock market dashboard")
+if not symbols:
+    st.info("Pick a few symbols in the sidebar. Try AAPL, MSFT or NVDA on Nasdaq.")
+    st.stop()
 
-        if not prices.empty:
-            st.line_chart(prices)
-        else:
-            st.info("No chart data is available.")
 
-        st.subheader("Percentage Performance")
+def draw_cards(changes):
+    cols = st.columns(len(changes) or 1)
+    for col, (symbol, c) in zip(cols, changes.items()):
+        delta = None if c["pct"] is None else f"{c['pct']:.2f}%"
+        col.metric(symbol, f"{c['close']:.2f}", delta=delta)
 
-        performance = price_frame(rows, as_percent=True)
 
-        if not performance.empty:
-            st.line_chart(performance)
-        else:
-            st.info("No percentage performance data is available.")
+@st.fragment(run_every="15m")
+def cards():
+    try:
+        if mode == "Intraday":
+            if not market_is_open(exchange_timezone(mic)) and "last_intraday" in st.session_state:
+                bars = st.session_state["last_intraday"]  # skip the API outside market hours
+                st.caption("Market closed. Showing the last prices we have.")
+            else:
+                bars = intraday_latest(symbols)
+                st.session_state["last_intraday"] = bars
+            cols = st.columns(len(bars) or 1)
+            for col, bar in zip(cols, bars):
+                col.metric(bar["symbol"], pick_price(bar))
+            return
+        changes = daily_changes(recent_eod(symbols))
+    except MarketstackError as err:
+        show_error(err)
+        last = st.session_state.get("last_cards")
+        if last:  # keep the last good data on screen and mark it stale
+            st.warning(f"Stale since {last['at']}")
+            draw_cards(last["changes"])
+        return
+    for symbol in symbols:
+        if symbol not in changes:
+            st.warning(f"No data for {symbol}")
+    st.session_state["last_cards"] = {"changes": changes, "at": datetime.now().strftime("%H:%M")}
+    draw_cards(changes)
+    if changes:
+        st.caption(f"Last trading day: {max(c['date'] for c in changes.values())}")
 
-    except MarketstackError as error:
-        st.error(f"Marketstack API error: {error}")
-    except Exception as error:
-        st.error(f"Something went wrong: {error}")
+
+cards()
+
+# Chart
+as_percent = st.toggle("Show as % change from start")
+try:
+    frame = price_frame(eod_range(symbols, date_from.isoformat(), date_to.isoformat()), as_percent)
+    if frame.empty:
+        st.info("No prices in this date range. It may be older than your plan allows.")
+    else:
+        st.line_chart(frame)
+except MarketstackError as err:
+    show_error(err)
+
+# Indices (optional, selected plans)
+with st.expander("Market indices"):
+    if st.button("Load indices"):
+        try:
+            st.write(pd.DataFrame(index_codes()).head(20))
+        except MarketstackError as err:
+            show_error(err)
+    codes = st.text_input("Index codes, comma separated (copy them from the list)")
+    for code in [c.strip() for c in codes.split(",") if c.strip()]:
+        try:
+            st.write(index_info(code))
+        except MarketstackError as err:
+            show_error(err)
+
+# Exchange overview (quick recipe 2), loaded on demand
+with st.expander("Exchange overview"):
+    if st.button("Load latest closes for the whole exchange"):
+        try:
+            rows = client().get_all(f"/exchanges/{mic}/eod/latest")
+            st.write(pd.DataFrame(rows).sort_values("volume", ascending=False).head(25))
+        except MarketstackError as err:
+            show_error(err)
+
+st.caption(f"Data as of {today}, source marketstack. Cached to protect your request budget.")
